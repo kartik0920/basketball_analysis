@@ -1,14 +1,266 @@
+"""
+Kalman Filter Enhanced Basketball Shot Detection System
+
+This implementation integrates a sophisticated Kalman filter into basketball shot detection
+to provide smoother tracking, better handling of missing detections, and physics-aware
+motion modeling for both regular shots and dunks.
+
+Key Features:
+- 6D state vector: position, velocity, acceleration
+- Physics-aware motion model with gravity effects
+- Robust handling of missing detections
+- Confidence-based adaptive thresholding
+- Enhanced trajectory analysis for shot classification
+- Comprehensive debug and monitoring capabilities
+
+Author: Basketball Analytics System
+Version: 2.0 (Kalman Enhanced)
+"""
+
 import numpy as np
 import math
-import sys
 
-sys.path.append("../")
-from utils.bbox_utils import get_center_of_bbox, measure_distance
+
+def get_center_of_bbox(bbox):
+    """Helper function to get center of bounding box."""
+    if not bbox:
+        return None
+    x1, y1, x2, y2 = bbox
+    return ((x1 + x2) // 2, (y1 + y2) // 2)
+
+
+def measure_distance(pos1, pos2):
+    """Helper function to measure distance between two positions."""
+    if not pos1 or not pos2:
+        return float("inf")
+    return math.sqrt((pos1[0] - pos2[0]) ** 2 + (pos1[1] - pos2[1]) ** 2)
+
+
+class BasketballKalmanFilter:
+    """
+    Enhanced Kalman Filter specifically designed for basketball tracking and shot detection.
+
+    State Vector: [x, y, vx, vy, ax, ay] - position, velocity, and acceleration in 2D
+    This 6-dimensional state allows for better tracking of basketball physics including gravity effects.
+    """
+
+    def __init__(self, dt=1 / 30.0, process_noise_cov=1e-2, measurement_noise_cov=1e-1):
+        """
+        Initialize the Kalman Filter for basketball tracking.
+
+        Args:
+            dt (float): Time step between frames (1/fps)
+            process_noise_cov (float): Process noise covariance
+            measurement_noise_cov (float): Measurement noise covariance
+        """
+        self.dt = dt
+        self.initialized = False
+
+        # State: [x, y, vx, vy, ax, ay] (6 dimensions)
+        self.state = np.zeros((6, 1))
+
+        # State transition matrix (A) - models constant acceleration motion
+        self.A = np.array(
+            [
+                [1, 0, self.dt, 0, 0.5 * self.dt**2, 0],
+                [0, 1, 0, self.dt, 0, 0.5 * self.dt**2],
+                [0, 0, 1, 0, self.dt, 0],
+                [0, 0, 0, 1, 0, self.dt],
+                [0, 0, 0, 0, 1, 0],
+                [0, 0, 0, 0, 0, 1],
+            ],
+            dtype=np.float32,
+        )
+
+        # Measurement matrix (H) - we can only observe position
+        self.H = np.array([[1, 0, 0, 0, 0, 0], [0, 1, 0, 0, 0, 0]], dtype=np.float32)
+
+        # Process noise covariance matrix (Q)
+        self.Q = np.eye(6) * process_noise_cov
+        # Give more weight to acceleration uncertainty (gravity effects)
+        self.Q[4, 4] *= 5  # x acceleration
+        self.Q[5, 5] *= 10  # y acceleration (gravity)
+
+        # Measurement noise covariance matrix (R)
+        self.R = np.eye(2) * measurement_noise_cov
+
+        # Error covariance matrix - initialize with high uncertainty
+        self.P = np.eye(6) * 1000
+
+        # Storage for tracking history
+        self.trajectory_history = []
+        self.prediction_history = []
+        self.confidence_history = []
+
+    def initialize(self, initial_position):
+        """
+        Initialize the filter with the first detected ball position.
+        """
+        x, y = initial_position
+
+        # Initialize state: [x, y, vx=0, vy=0, ax=0, ay=gravity]
+        gravity_pixels = 9.8 * (self.dt**2) * 30  # Convert gravity to pixels/frame^2
+
+        self.state = np.array(
+            [[x], [y], [0], [0], [0], [gravity_pixels]], dtype=np.float32
+        )
+        self.initialized = True
+        self.trajectory_history.append((x, y))
+
+    def predict(self):
+        """Predict the next state of the basketball."""
+        if not self.initialized:
+            return None
+
+        # Prediction step: x_k = A * x_{k-1}
+        self.state = self.A @ self.state
+
+        # Update error covariance: P_k = A * P_{k-1} * A^T + Q
+        self.P = self.A @ self.P @ self.A.T + self.Q
+
+        predicted_pos = (int(self.state[0, 0]), int(self.state[1, 0]))
+        self.prediction_history.append(predicted_pos)
+        return predicted_pos
+
+    def update(self, measurement=None):
+        """Update the filter with a new measurement (or handle missing measurements)."""
+        if not self.initialized:
+            if measurement:
+                self.initialize(measurement)
+                return measurement
+            return None
+
+        if measurement is not None:
+            # We have a measurement - perform correction step
+            z = np.array([[measurement[0]], [measurement[1]]], dtype=np.float32)
+
+            # Innovation: y = z - H * x
+            y = z - self.H @ self.state
+
+            # Innovation covariance: S = H * P * H^T + R
+            S = self.H @ self.P @ self.H.T + self.R
+
+            # Kalman gain: K = P * H^T * S^{-1}
+            K = self.P @ self.H.T @ np.linalg.inv(S)
+
+            # Update state: x = x + K * y
+            self.state = self.state + K @ y
+
+            # Update error covariance: P = (I - K * H) * P
+            I = np.eye(6)
+            self.P = (I - K @ self.H) @ self.P
+
+            estimated_pos = (int(self.state[0, 0]), int(self.state[1, 0]))
+
+            # Calculate confidence based on innovation
+            innovation_magnitude = np.linalg.norm(y)
+            confidence = max(0, 1 - innovation_magnitude / 100)
+
+        else:
+            # No measurement - use prediction only and increase uncertainty
+            estimated_pos = (
+                self.prediction_history[-1] if self.prediction_history else None
+            )
+            confidence = (
+                max(0, self.confidence_history[-1] - 0.1)
+                if self.confidence_history
+                else 0.5
+            )
+
+            # Increase process noise when we lose the ball
+            self.Q *= 1.02  # Smaller increment to avoid instability
+
+        if estimated_pos:
+            self.trajectory_history.append(estimated_pos)
+            self.confidence_history.append(confidence)
+
+        return estimated_pos
+
+    def get_velocity(self):
+        """Get the current velocity estimate."""
+        if not self.initialized:
+            return (0, 0)
+        return (float(self.state[2, 0]), float(self.state[3, 0]))
+
+    def get_acceleration(self):
+        """Get the current acceleration estimate."""
+        if not self.initialized:
+            return (0, 0)
+        return (float(self.state[4, 0]), float(self.state[5, 0]))
+
+    def get_trajectory_analysis(self, window_size=10):
+        """Analyze the recent trajectory for shot detection characteristics."""
+        if len(self.trajectory_history) < 3:
+            return {"valid": False, "reason": "insufficient_data"}
+
+        recent_positions = self.trajectory_history[-window_size:]
+        recent_confidence = (
+            self.confidence_history[-window_size:]
+            if self.confidence_history
+            else [1.0] * len(recent_positions)
+        )
+
+        # Calculate instantaneous velocities from position differences
+        velocities = []
+        for i in range(1, len(recent_positions)):
+            dx = recent_positions[i][0] - recent_positions[i - 1][0]
+            dy = recent_positions[i][1] - recent_positions[i - 1][1]
+            speed = math.sqrt(dx**2 + dy**2)
+            velocities.append(speed)
+
+        if not velocities:
+            return {"valid": False, "reason": "no_velocity_data"}
+
+        # Get current estimates from Kalman filter
+        current_vel = self.get_velocity()
+        current_acc = self.get_acceleration()
+
+        analysis = {
+            "valid": True,
+            "avg_speed": np.mean(velocities),
+            "max_speed": np.max(velocities),
+            "current_velocity": current_vel,
+            "current_acceleration": current_acc,
+            "avg_confidence": np.mean(recent_confidence),
+            "trajectory_length": len(recent_positions),
+            "vertical_movement": recent_positions[-1][1] - recent_positions[0][1],
+            "horizontal_movement": recent_positions[-1][0] - recent_positions[0][0],
+        }
+
+        # Shot type classification based on Kalman estimates
+        speed_magnitude = math.sqrt(current_vel[0] ** 2 + current_vel[1] ** 2)
+
+        if speed_magnitude > 15 and current_vel[1] > 10:  # Fast downward movement
+            analysis["shot_type"] = "dunk"
+            analysis["dunk_confidence"] = min(1.0, speed_magnitude / 20)
+        elif (
+            current_vel[1] > 0 and analysis["vertical_movement"] > 5
+        ):  # Downward trajectory
+            analysis["shot_type"] = "regular_shot"
+            analysis["shot_confidence"] = analysis["avg_confidence"]
+        else:
+            analysis["shot_type"] = "unknown"
+            analysis["shot_confidence"] = 0.0
+
+        return analysis
+
+    def reset(self):
+        """Reset the filter for a new tracking sequence."""
+        self.initialized = False
+        self.trajectory_history = []
+        self.prediction_history = []
+        self.confidence_history = []
+
+        # Reset covariances
+        self.P = np.eye(6) * 1000
+        self.Q = np.eye(6) * 1e-2
+        self.Q[4, 4] *= 5
+        self.Q[5, 5] *= 10
 
 
 class ShotDetector:
     """
-    Enhanced shot detector that handles both regular shots and dunks.
+    Enhanced shot detector that handles both regular shots and dunks with Kalman filtering.
     """
 
     def __init__(
@@ -19,15 +271,17 @@ class ShotDetector:
         secondary_overlap_threshold=0.01,
         proximity_threshold=100,
         # Dunk-specific thresholds
-        dunk_overlap_threshold=0.3,  # Higher overlap for dunks
-        dunk_velocity_threshold=15,  # Fast downward movement
-        dunk_proximity_threshold=80,  # Closer to hoop
+        dunk_overlap_threshold=0.3,
+        dunk_velocity_threshold=15,
+        dunk_proximity_threshold=80,
         trajectory_frames=5,
         shot_cooldown=20,
+        # Kalman filter parameters
+        kalman_dt=1 / 30.0,
+        kalman_process_noise=1e-2,
+        kalman_measurement_noise=1e-1,
     ):
-        """
-        Initialize with parameters for both regular shots and dunks.
-        """
+        """Initialize with parameters for both regular shots and dunks, plus Kalman filtering."""
         self.hoop_keypoint_idx = hoop_keypoint_idx
 
         # Regular shot parameters
@@ -44,13 +298,21 @@ class ShotDetector:
         self.shot_cooldown = shot_cooldown
 
         # Multiple hoop region sizes
-        self.large_hoop_size = (200, 120)  # Even larger for dunks
+        self.large_hoop_size = (200, 120)
         self.medium_hoop_size = (150, 100)
         self.small_hoop_size = (100, 80)
 
-        # Ball tracking
+        # Kalman filter for ball tracking
+        self.kalman_filter = BasketballKalmanFilter(
+            dt=kalman_dt,
+            process_noise_cov=kalman_process_noise,
+            measurement_noise_cov=kalman_measurement_noise,
+        )
+
+        # Ball tracking - keeping both for compatibility and debugging
         self.ball_positions_history = []
-        self.max_history = 25  # Longer history for better dunk detection
+        self.kalman_positions_history = []
+        self.max_history = 25
 
         # Shot statistics
         self.team_shots = {1: 0, 2: 0}
@@ -58,14 +320,64 @@ class ShotDetector:
         self.shot_events = []
         self.last_shot_frame = -100
 
-        # Debug tracking
+        # Enhanced debug tracking
         self.debug_info = []
         self.dunk_attempts = []
+        self.kalman_debug_info = []
+
+    def update_ball_tracking_with_kalman(self, ball_bbox, frame_idx):
+        """Update ball tracking using Kalman filter for smoother trajectory estimation."""
+        # Extract ball center position from bbox
+        ball_center = None
+        if ball_bbox:
+            ball_center = get_center_of_bbox(ball_bbox)
+
+        # Kalman filter prediction and update
+        predicted_pos = self.kalman_filter.predict()
+        filtered_pos = self.kalman_filter.update(ball_center)
+
+        # Get trajectory analysis from Kalman filter
+        kalman_analysis = self.kalman_filter.get_trajectory_analysis(window_size=8)
+
+        # Calculate confidence
+        confidence = (
+            kalman_analysis.get("avg_confidence", 0.5)
+            if kalman_analysis["valid"]
+            else 0.1
+        )
+
+        # Update tracking histories
+        if ball_center:
+            self.ball_positions_history.append(ball_center)
+        if filtered_pos:
+            self.kalman_positions_history.append(filtered_pos)
+
+        # Maintain history limits
+        if len(self.ball_positions_history) > self.max_history:
+            self.ball_positions_history.pop(0)
+        if len(self.kalman_positions_history) > self.max_history:
+            self.kalman_positions_history.pop(0)
+
+        # Store Kalman debug info
+        velocity = self.kalman_filter.get_velocity()
+        acceleration = self.kalman_filter.get_acceleration()
+
+        kalman_debug = {
+            "frame": frame_idx,
+            "raw_detection": ball_center,
+            "predicted_position": predicted_pos,
+            "filtered_position": filtered_pos,
+            "velocity": velocity,
+            "acceleration": acceleration,
+            "confidence": confidence,
+            "trajectory_analysis": kalman_analysis,
+        }
+        self.kalman_debug_info.append(kalman_debug)
+
+        return filtered_pos, confidence, kalman_analysis
 
     def get_multiple_hoop_regions(self, court_keypoints, frame_shape):
-        """
-        Generate multiple hoop regions optimized for both shots and dunks.
-        """
+        """Generate multiple hoop regions optimized for both shots and dunks."""
         hoop_regions = []
         frame_height, frame_width = frame_shape[:2]
 
@@ -78,7 +390,6 @@ class ShotDetector:
             try:
                 hoop_x, hoop_y = court_keypoints[self.hoop_keypoint_idx]
 
-                # Create multiple sized regions around the keypoint
                 for size_name, (w, h) in [
                     ("large", self.large_hoop_size),
                     ("medium", self.medium_hoop_size),
@@ -98,21 +409,20 @@ class ShotDetector:
             except (IndexError, TypeError):
                 pass
 
-        # Strategy 2: Multiple estimated positions with extended vertical range for dunks
+        # Strategy 2: Multiple estimated positions
         estimated_positions = [
-            (0.85, 0.12, 0.28),  # Top right - extended down for dunks
-            (0.15, 0.12, 0.28),  # Top left - extended down for dunks
-            (0.85, 0.20, 0.35),  # Right side, lower
-            (0.15, 0.20, 0.35),  # Left side, lower
+            (0.85, 0.12, 0.28),
+            (0.15, 0.12, 0.28),
+            (0.85, 0.20, 0.35),
+            (0.15, 0.20, 0.35),
         ]
 
         for i, (x_ratio, y_ratio_top, y_ratio_bottom) in enumerate(estimated_positions):
             hoop_x = int(frame_width * x_ratio)
             hoop_y_center = int(frame_height * ((y_ratio_top + y_ratio_bottom) / 2))
 
-            # Extended height region for dunks
             w, h = self.large_hoop_size
-            h = int(h * 1.5)  # 50% taller for dunk detection
+            h = int(h * 1.5)  # Taller for dunk detection
 
             x1 = hoop_x - w // 2
             y1 = hoop_y_center - h // 2
@@ -130,9 +440,7 @@ class ShotDetector:
         return hoop_regions
 
     def calculate_overlap_and_proximity(self, ball_bbox, hoop_region):
-        """
-        Calculate overlap and proximity with enhanced precision.
-        """
+        """Calculate overlap and proximity with enhanced precision."""
         if not ball_bbox or not hoop_region:
             return 0.0, float("inf")
 
@@ -161,76 +469,82 @@ class ShotDetector:
 
         return overlap, proximity
 
-    def analyze_dunk_pattern(self, recent_positions, hoop_center):
-        """
-        Analyze ball movement pattern for dunk characteristics.
-        """
+    def analyze_dunk_pattern_enhanced(
+        self, recent_positions, hoop_center, kalman_analysis
+    ):
+        """Analyze ball movement pattern for dunk characteristics using Kalman filter data."""
         if len(recent_positions) < 4:
             return {"is_dunk": False, "confidence": 0, "pattern": "insufficient_data"}
 
-        # Calculate velocities between positions
+        # Original velocity-based analysis
         velocities = []
         vertical_velocities = []
 
         for i in range(1, len(recent_positions)):
             dx = recent_positions[i][0] - recent_positions[i - 1][0]
             dy = recent_positions[i][1] - recent_positions[i - 1][1]
-
             velocity = math.sqrt(dx * dx + dy * dy)
             velocities.append(velocity)
-            vertical_velocities.append(dy)  # Positive = downward
+            vertical_velocities.append(dy)
 
         if not velocities:
             return {"is_dunk": False, "confidence": 0, "pattern": "no_velocity"}
 
-        # Dunk characteristics
+        # Calculate traditional metrics
         avg_velocity = sum(velocities) / len(velocities)
         max_velocity = max(velocities)
         avg_vertical_velocity = sum(vertical_velocities) / len(vertical_velocities)
         max_downward_velocity = max(vertical_velocities)
 
-        # Check for dunk patterns
+        # Enhanced analysis using Kalman filter estimates
         dunk_indicators = 0
         pattern_type = "regular_shot"
 
-        # 1. High overall velocity (fast movement)
-        if max_velocity > self.dunk_velocity_threshold:
-            dunk_indicators += 2
+        # Get Kalman velocity and acceleration estimates
+        kalman_vel = (
+            kalman_analysis.get("current_velocity", (0, 0))
+            if kalman_analysis["valid"]
+            else (0, 0)
+        )
+        kalman_acc = (
+            kalman_analysis.get("current_acceleration", (0, 0))
+            if kalman_analysis["valid"]
+            else (0, 0)
+        )
+        kalman_speed = math.sqrt(kalman_vel[0] ** 2 + kalman_vel[1] ** 2)
 
-        # 2. Strong downward movement
-        if avg_vertical_velocity > 8:  # Significant downward movement
-            dunk_indicators += 2
+        # Enhanced dunk detection using Kalman estimates
+        if kalman_analysis["valid"]:
+            if kalman_speed > self.dunk_velocity_threshold:
+                dunk_indicators += 3
 
-        # 3. Very fast downward movement in recent frames
-        if max_downward_velocity > 12:
-            dunk_indicators += 3
-            pattern_type = "fast_dunk"
+            if kalman_vel[1] > 12:  # Fast downward movement
+                dunk_indicators += 3
+                pattern_type = "kalman_fast_dunk"
 
-        # 4. Acceleration pattern (getting faster)
-        if len(velocities) >= 3:
-            recent_avg = sum(velocities[-3:]) / 3
-            early_avg = sum(velocities[:3]) / 3
-            if recent_avg > early_avg * 1.3:  # 30% faster recently
+            if kalman_acc[1] > 5:  # Accelerating downward
                 dunk_indicators += 2
 
-        # 5. Proximity to hoop during fast movement
+        # Traditional indicators (lower weights)
+        if max_velocity > self.dunk_velocity_threshold:
+            dunk_indicators += 1
+
+        if avg_vertical_velocity > 8:
+            dunk_indicators += 1
+
+        if max_downward_velocity > 12:
+            dunk_indicators += 2
+
+        # Proximity check
         ball_center = recent_positions[-1]
         distance_to_hoop = measure_distance(ball_center, hoop_center)
 
-        if distance_to_hoop < self.dunk_proximity_threshold and max_velocity > 10:
+        if distance_to_hoop < self.dunk_proximity_threshold and kalman_speed > 10:
             dunk_indicators += 2
 
-        # 6. Vertical trajectory (ball moving mostly up-down near hoop)
-        if len(recent_positions) >= 4:
-            total_horizontal = abs(recent_positions[-1][0] - recent_positions[0][0])
-            total_vertical = abs(recent_positions[-1][1] - recent_positions[0][1])
-
-            if total_vertical > total_horizontal * 1.5:  # More vertical than horizontal
-                dunk_indicators += 1
-
         # Determine if it's likely a dunk
-        is_dunk = dunk_indicators >= 4
-        confidence = min(dunk_indicators / 8.0, 1.0)  # Scale to 0-1
+        is_dunk = dunk_indicators >= 5
+        confidence = min(dunk_indicators / 10.0, 1.0)
 
         return {
             "is_dunk": is_dunk,
@@ -238,15 +552,16 @@ class ShotDetector:
             "pattern": pattern_type,
             "avg_velocity": avg_velocity,
             "max_velocity": max_velocity,
-            "avg_vertical_velocity": avg_vertical_velocity,
-            "max_downward_velocity": max_downward_velocity,
+            "kalman_speed": kalman_speed,
+            "kalman_velocity": kalman_vel,
+            "kalman_acceleration": kalman_acc,
             "indicators": dunk_indicators,
         }
 
-    def analyze_regular_shot_trajectory(self, recent_positions):
-        """
-        Analyze trajectory for regular shot patterns.
-        """
+    def analyze_regular_shot_trajectory_enhanced(
+        self, recent_positions, kalman_analysis
+    ):
+        """Analyze trajectory for regular shot patterns using Kalman filter data."""
         if len(recent_positions) < 3:
             return {"valid": False, "score": 0}
 
@@ -258,14 +573,12 @@ class ShotDetector:
             "arc_quality": 0,
         }
 
-        # Check for parabolic arc (typical of shots)
+        # Traditional analysis
         y_positions = [pos[1] for pos in recent_positions]
-
-        # Look for arc pattern (up then down, or just down)
         total_vertical = y_positions[-1] - y_positions[0]
         trajectory_info["downward_movement"] = total_vertical
 
-        # Calculate velocity changes (deceleration indicates shot arc)
+        # Calculate velocity changes
         if len(recent_positions) >= 4:
             velocities = []
             for i in range(1, len(recent_positions)):
@@ -278,30 +591,31 @@ class ShotDetector:
                 velocity_change = velocities[-1] - velocities[0]
                 trajectory_info["velocity_change"] = velocity_change
 
-        # Scoring for regular shots
+        # Enhanced analysis using Kalman filter
         score = 0
 
-        # Moderate downward movement
+        if kalman_analysis["valid"]:
+            kalman_vel = kalman_analysis.get("current_velocity", (0, 0))
+            kalman_speed = math.sqrt(kalman_vel[0] ** 2 + kalman_vel[1] ** 2)
+
+            # Moderate speed (regular shots are typically slower than dunks)
+            if 3 < kalman_speed < 12:
+                score += 3
+
+            # Moderate downward movement
+            if 0 < kalman_vel[1] < 10:
+                score += 3
+
+            # High confidence from Kalman tracking
+            if kalman_analysis.get("avg_confidence", 0) > 0.7:
+                score += 2
+
+        # Traditional scoring
         if 5 < total_vertical < 40:
-            score += 3
+            score += 2
 
-        # Deceleration (ball slowing down)
         if trajectory_info["velocity_change"] < -2:
-            score += 2
-
-        # Not too fast (unlike dunks)
-        avg_velocity = sum(
-            [
-                math.sqrt(
-                    (recent_positions[i][0] - recent_positions[i - 1][0]) ** 2
-                    + (recent_positions[i][1] - recent_positions[i - 1][1]) ** 2
-                )
-                for i in range(1, len(recent_positions))
-            ]
-        ) / (len(recent_positions) - 1)
-
-        if avg_velocity < 10:  # Regular shot speed
-            score += 2
+            score += 1
 
         trajectory_info["score"] = score
         trajectory_info["valid"] = score >= 4
@@ -309,24 +623,32 @@ class ShotDetector:
         return trajectory_info
 
     def detect_shot_aggressive(self, ball_bbox, hoop_regions, frame_idx):
-        """
-        Enhanced detection for both regular shots and dunks.
-        """
-        if not ball_bbox or not hoop_regions:
+        """Enhanced shot detection using Kalman filter for improved accuracy."""
+        if not hoop_regions:
             return False, {}
 
-        # Update ball position history
-        ball_center = get_center_of_bbox(ball_bbox)
-        self.ball_positions_history.append(ball_center)
-
-        if len(self.ball_positions_history) > self.max_history:
-            self.ball_positions_history.pop(0)
+        # Update ball tracking with Kalman filter
+        filtered_pos, confidence, kalman_analysis = (
+            self.update_ball_tracking_with_kalman(ball_bbox, frame_idx)
+        )
 
         # Check cooldown
         if frame_idx - self.last_shot_frame < self.shot_cooldown:
             return False, {}
 
-        # Test all hoop regions
+        if not filtered_pos:
+            return False, {}
+
+        # Create synthetic bbox from filtered position
+        bbox_size = 20
+        synthetic_bbox = (
+            filtered_pos[0] - bbox_size // 2,
+            filtered_pos[1] - bbox_size // 2,
+            filtered_pos[0] + bbox_size // 2,
+            filtered_pos[1] + bbox_size // 2,
+        )
+
+        # Test all hoop regions using Kalman-filtered position
         best_detection = {
             "shot_detected": False,
             "best_overlap": 0,
@@ -334,72 +656,87 @@ class ShotDetector:
             "region_type": None,
             "detection_reason": None,
             "shot_type": "unknown",
+            "confidence": confidence,
+            "kalman_analysis": kalman_analysis,
         }
 
         for region in hoop_regions:
-            overlap, proximity = self.calculate_overlap_and_proximity(ball_bbox, region)
+            overlap, proximity = self.calculate_overlap_and_proximity(
+                synthetic_bbox, region
+            )
 
             shot_detected = False
             detection_reason = None
             shot_type = "regular"
 
-            # DUNK DETECTION (priority)
-            if len(self.ball_positions_history) >= 4:
-                dunk_analysis = self.analyze_dunk_pattern(
-                    self.ball_positions_history[-6:], region["center"]
+            # Enhanced dunk detection using Kalman analysis
+            if len(self.kalman_positions_history) >= 4:
+                dunk_analysis = self.analyze_dunk_pattern_enhanced(
+                    self.kalman_positions_history[-6:],
+                    region["center"],
+                    kalman_analysis,
                 )
 
-                if dunk_analysis["is_dunk"] and dunk_analysis["confidence"] > 0.5:
-                    # Dunk detection criteria
-                    if overlap > self.dunk_overlap_threshold or (
-                        proximity < self.dunk_proximity_threshold and overlap > 0.1
+                if dunk_analysis["is_dunk"] and dunk_analysis["confidence"] > 0.4:
+                    if overlap > self.dunk_overlap_threshold * 0.6 or (
+                        proximity < self.dunk_proximity_threshold and overlap > 0.05
                     ):
                         shot_detected = True
                         shot_type = "dunk"
-                        detection_reason = f"dunk_pattern_conf_{dunk_analysis['confidence']:.2f}_vel_{dunk_analysis['max_velocity']:.1f}"
+                        detection_reason = f"kalman_dunk_conf_{dunk_analysis['confidence']:.2f}_speed_{dunk_analysis['kalman_speed']:.1f}"
 
-                        # Store dunk attempt info
                         self.dunk_attempts.append(
                             {
                                 "frame": frame_idx,
                                 "analysis": dunk_analysis,
                                 "overlap": overlap,
                                 "proximity": proximity,
+                                "kalman_enhanced": True,
                             }
                         )
 
-            # REGULAR SHOT DETECTION (if not dunk)
-            if not shot_detected:
-                # Method 1: High overlap
-                if overlap > self.primary_overlap_threshold:
-                    shot_detected = True
-                    detection_reason = f"high_overlap_{overlap:.3f}"
+            # Enhanced regular shot detection using Kalman analysis
+            if (
+                not shot_detected
+                and len(self.kalman_positions_history) >= self.trajectory_frames
+            ):
+                trajectory = self.analyze_regular_shot_trajectory_enhanced(
+                    self.kalman_positions_history[-self.trajectory_frames :],
+                    kalman_analysis,
+                )
 
-                # Method 2: Medium overlap + proximity
-                elif (
-                    overlap > self.secondary_overlap_threshold
-                    and proximity < self.proximity_threshold
-                ):
+                if trajectory["valid"]:
+                    confidence_multiplier = 1 + confidence * 0.3
+
+                    if (
+                        overlap > self.primary_overlap_threshold / confidence_multiplier
+                        or (
+                            overlap
+                            > self.secondary_overlap_threshold / confidence_multiplier
+                            and proximity
+                            < self.proximity_threshold * confidence_multiplier
+                        )
+                    ):
+
+                        shot_detected = True
+                        shot_type = "regular"
+                        detection_reason = f"kalman_trajectory_score_{trajectory['score']}_conf_{confidence:.2f}"
+
+            # Fallback: Traditional detection with Kalman confidence boost
+            if not shot_detected:
+                confidence_boost = 1 + confidence * 0.2
+
+                if overlap > self.primary_overlap_threshold / confidence_boost:
                     shot_detected = True
                     detection_reason = (
-                        f"overlap+proximity_{overlap:.3f}_{proximity:.1f}"
+                        f"kalman_boosted_overlap_{overlap:.3f}_conf_{confidence:.2f}"
                     )
-
-                # Method 3: Very close proximity
-                elif proximity < 50:
+                elif (
+                    overlap > self.secondary_overlap_threshold / confidence_boost
+                    and proximity < self.proximity_threshold * confidence_boost
+                ):
                     shot_detected = True
-                    detection_reason = f"close_proximity_{proximity:.1f}"
-
-                # Method 4: Trajectory-based for regular shots
-                elif len(self.ball_positions_history) >= self.trajectory_frames:
-                    trajectory = self.analyze_regular_shot_trajectory(
-                        self.ball_positions_history[-self.trajectory_frames :]
-                    )
-                    if trajectory["valid"] and (
-                        overlap > 0.001 or proximity < self.proximity_threshold * 1.2
-                    ):
-                        shot_detected = True
-                        detection_reason = f"trajectory_score_{trajectory['score']}"
+                    detection_reason = f"kalman_boosted_proximity_{proximity:.1f}_conf_{confidence:.2f}"
 
             # Update best detection
             if shot_detected and (
@@ -414,35 +751,39 @@ class ShotDetector:
                         "region_type": region["type"],
                         "detection_reason": detection_reason,
                         "shot_type": shot_type,
+                        "confidence": confidence,
+                        "kalman_analysis": kalman_analysis,
                     }
                 )
 
         # Store debug info
         debug_entry = {
             "frame": frame_idx,
-            "ball_center": ball_center,
+            "ball_center": get_center_of_bbox(ball_bbox) if ball_bbox else None,
+            "kalman_filtered": filtered_pos,
+            "kalman_confidence": confidence,
             "best_overlap": best_detection["best_overlap"],
             "best_proximity": best_detection["best_proximity"],
             "shot_detected": best_detection["shot_detected"],
             "detection_reason": best_detection["detection_reason"],
             "region_type": best_detection["region_type"],
             "shot_type": best_detection.get("shot_type", "regular"),
-            "trajectory_length": len(self.ball_positions_history),
+            "trajectory_length": len(self.kalman_positions_history),
         }
         self.debug_info.append(debug_entry)
 
         if best_detection["shot_detected"]:
             self.last_shot_frame = frame_idx
+            shot_type = best_detection["shot_type"].upper()
             print(
-                f"{best_detection['shot_type'].upper()} DETECTED at frame {frame_idx}: {best_detection['detection_reason']} using {best_detection['region_type']}"
+                f"KALMAN-ENHANCED {shot_type} DETECTED at frame {frame_idx}: "
+                f"{best_detection['detection_reason']} using {best_detection['region_type']}"
             )
 
         return best_detection["shot_detected"], best_detection
 
     def update_shot_statistics(self, player_id, team_id, frame_idx, detection_info):
-        """
-        Update shot statistics with shot type information.
-        """
+        """Update shot statistics with enhanced shot type information."""
         if team_id not in [1, 2]:
             return False
 
@@ -458,7 +799,7 @@ class ShotDetector:
             self.player_shots[effective_player_id] = 0
         self.player_shots[effective_player_id] += 1
 
-        # Record detailed shot event with type
+        # Record detailed shot event with Kalman information
         shot_event = {
             "frame": frame_idx,
             "player_id": effective_player_id,
@@ -468,6 +809,8 @@ class ShotDetector:
             "region_type": detection_info.get("region_type", "unknown"),
             "overlap": detection_info.get("best_overlap", 0),
             "proximity": detection_info.get("best_proximity", 0),
+            "kalman_confidence": detection_info.get("confidence", 0),
+            "kalman_enhanced": True,
         }
         self.shot_events.append(shot_event)
 
@@ -481,30 +824,20 @@ class ShotDetector:
         player_assignment,
         video_frames,
     ):
-        """
-        Detect both regular shots and dunks in video.
-        """
+        """Detect both regular shots and dunks in video using Kalman filtering."""
         shot_events_per_frame = [-1] * len(ball_tracks)
         total_shots_detected = 0
         dunks_detected = 0
 
         print(
-            f"Starting ENHANCED shot detection (regular + dunks) for {len(ball_tracks)} frames..."
+            f"Starting KALMAN-ENHANCED shot detection for {len(ball_tracks)} frames..."
         )
-        print(
-            f"Regular shot thresholds: overlap_primary={self.primary_overlap_threshold}, overlap_secondary={self.secondary_overlap_threshold}"
-        )
-        print(
-            f"Dunk thresholds: overlap={self.dunk_overlap_threshold}, velocity={self.dunk_velocity_threshold}"
-        )
+        print(f"Kalman filter parameters: dt={self.kalman_filter.dt:.4f}")
 
         for frame_idx in range(len(ball_tracks)):
             # Get ball information
             ball_info = ball_tracks[frame_idx].get(1, {})
             ball_bbox = ball_info.get("bbox")
-
-            if not ball_bbox:
-                continue
 
             # Get court keypoints
             court_keypoints = []
@@ -519,7 +852,7 @@ class ShotDetector:
             )
             hoop_regions = self.get_multiple_hoop_regions(court_keypoints, frame_shape)
 
-            # Enhanced detection
+            # Kalman-enhanced detection
             shot_detected, detection_info = self.detect_shot_aggressive(
                 ball_bbox, hoop_regions, frame_idx
             )
@@ -552,30 +885,59 @@ class ShotDetector:
                         dunks_detected += 1
 
                     shot_type = detection_info.get("shot_type", "regular").upper()
+                    kalman_conf = detection_info.get("confidence", 0)
+
                     print(
-                        f"{shot_type} CONFIRMED #{total_shots_detected}: Frame {frame_idx}, Player {shooter_id}, Team {shooter_team}"
+                        f"KALMAN {shot_type} CONFIRMED #{total_shots_detected}: "
+                        f"Frame {frame_idx}, Player {shooter_id}, Team {shooter_team}, "
+                        f"Confidence {kalman_conf:.2f}"
                     )
 
-        print(f"\n=== FINAL ENHANCED DETECTION RESULTS ===")
+        print(f"\n=== FINAL KALMAN-ENHANCED DETECTION RESULTS ===")
         print(f"Total shots detected: {total_shots_detected}")
         print(f"Regular shots: {total_shots_detected - dunks_detected}")
         print(f"Dunks detected: {dunks_detected}")
         print(f"Team 1 shots: {self.team_shots[1]}")
         print(f"Team 2 shots: {self.team_shots[2]}")
 
+        if self.kalman_debug_info:
+            avg_confidence = np.mean(
+                [info.get("confidence", 0) for info in self.kalman_debug_info]
+            )
+            print(f"Average Kalman confidence: {avg_confidence:.3f}")
+
         return shot_events_per_frame
 
     def print_detailed_debug(self, max_entries=20):
-        """
-        Print enhanced debug information including dunk analysis.
-        """
-        print(f"\n=== ENHANCED SHOT DETECTION DEBUG ===")
+        """Print detailed debug information including Kalman filter analysis."""
+        print(f"\n=== KALMAN-ENHANCED SHOT DETECTION DEBUG ===")
         print(f"Total frames analyzed: {len(self.debug_info)}")
+        print(f"Kalman debug entries: {len(self.kalman_debug_info)}")
         print(f"Dunk attempts analyzed: {len(self.dunk_attempts)}")
 
         if not self.debug_info:
             print("No debug information available!")
             return
+
+        # Kalman filter statistics
+        if self.kalman_debug_info:
+            confidences = [entry["confidence"] for entry in self.kalman_debug_info]
+            velocities = [
+                entry["velocity"]
+                for entry in self.kalman_debug_info
+                if entry["velocity"]
+            ]
+
+            print(f"\nKalman Filter Performance:")
+            print(f"  - Average confidence: {np.mean(confidences):.3f}")
+            print(
+                f"  - Confidence range: {np.min(confidences):.3f} - {np.max(confidences):.3f}"
+            )
+
+            if velocities:
+                speeds = [math.sqrt(v[0] ** 2 + v[1] ** 2) for v in velocities]
+                print(f"  - Average speed: {np.mean(speeds):.1f} pixels/frame")
+                print(f"  - Max speed: {np.max(speeds):.1f} pixels/frame")
 
         # Shot type statistics
         shot_types = {}
@@ -584,35 +946,18 @@ class ShotDetector:
                 shot_type = entry.get("shot_type", "regular")
                 shot_types[shot_type] = shot_types.get(shot_type, 0) + 1
 
-        print(f"Detections by shot type:")
+        print(f"\nDetections by shot type:")
         for shot_type, count in shot_types.items():
             print(f"  - {shot_type}: {count}")
 
-        # Regular debug info
-        overlaps = [d["best_overlap"] for d in self.debug_info]
-        proximities = [
-            d["best_proximity"]
-            for d in self.debug_info
-            if d["best_proximity"] != float("inf")
-        ]
-
-        print(f"Overlap statistics:")
-        print(f"  - Max overlap: {max(overlaps):.4f}")
-        print(
-            f"  - Dunk threshold ({self.dunk_overlap_threshold}): {len([o for o in overlaps if o > self.dunk_overlap_threshold])}"
-        )
-
-        if proximities:
-            print(f"Proximity statistics:")
-            print(f"  - Min distance: {min(proximities):.1f} pixels")
-            print(
-                f"  - Within dunk threshold ({self.dunk_proximity_threshold}): {len([p for p in proximities if p < self.dunk_proximity_threshold])}"
-            )
-
-        # Show recent significant activity
-        print(f"\nLast {max_entries} frames with detections:")
+        # Show recent detections
+        print(f"\nLast {max_entries} frames with Kalman-enhanced detections:")
         detected_frames = [d for d in self.debug_info if d["shot_detected"]]
 
         for entry in detected_frames[-max_entries:]:
             shot_type = entry.get("shot_type", "regular").upper()
-            print(f"Frame {entry['frame']}: {shot_type} - {entry['detection_reason']}")
+            kalman_conf = entry.get("kalman_confidence", 0)
+            print(
+                f"Frame {entry['frame']}: {shot_type} - {entry['detection_reason']}, "
+                f"Kalman Conf: {kalman_conf:.2f}"
+            )

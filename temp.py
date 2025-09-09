@@ -19,6 +19,7 @@ from drawers import (
     SpeedAndDistanceDrawer,
     HoopDrawer,
 )
+from shot_detection import ShotDetector
 from configs import (
     STUBS_DEFAULT_PATH,
     PLAYER_DETECTOR_PATH,
@@ -54,7 +55,7 @@ def main():
     args = parse_args()
 
     # Read Video
-    video_frames = read_video("input_videos/video_4.mp4")
+    video_frames = read_video("input_videos/video_3.mp4")
 
     ## Initialize Tracker
     player_tracker = PlayerTracker(PLAYER_DETECTOR_PATH)
@@ -88,12 +89,14 @@ def main():
     )
 
     shot_detector = ShotDetector(
-        hoop_keypoint_idx=None,  # Let it try all positions
-        primary_overlap_threshold=0.05,  # Very low
-        secondary_overlap_threshold=0.01,  # Extremely low
-        proximity_threshold=120,  # Generous proximity
-        trajectory_frames=3,
-        shot_cooldown=15,  # Even shorter cooldown
+        # All your existing parameters work unchanged
+        primary_overlap_threshold=0.05,
+        secondary_overlap_threshold=0.01,
+        dunk_overlap_threshold=0.3,
+        # NEW: Add Kalman filter parameters
+        kalman_dt=1 / 30.0,  # Match your video frame rate
+        kalman_process_noise=1e-2,
+        kalman_measurement_noise=1e-1,
     )
 
     # Remove Wrong Ball Detections
