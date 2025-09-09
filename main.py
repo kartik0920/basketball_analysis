@@ -25,7 +25,11 @@ from configs import (
     BALL_DETECTOR_PATH,
     COURT_KEYPOINT_DETECTOR_PATH,
     OUTPUT_VIDEO_PATH,
+    HOOP_DETECTOR_PATH,
 )
+
+from shot_detection import ShotDetector
+from drawers import ShotDrawer
 
 
 def parse_args():
@@ -55,7 +59,7 @@ def main():
     ## Initialize Tracker
     player_tracker = PlayerTracker(PLAYER_DETECTOR_PATH)
     ball_tracker = BallTracker(BALL_DETECTOR_PATH)
-    hoop_tracker = HoopTracker(PLAYER_DETECTOR_PATH)
+    hoop_tracker = HoopTracker(HOOP_DETECTOR_PATH)
 
     ## Initialize Keypoint Detector
     court_keypoint_detector = CourtKeypointDetector(COURT_KEYPOINT_DETECTOR_PATH)
@@ -75,11 +79,21 @@ def main():
     hoop_track = hoop_tracker.get_object_tracks(
         video_frames,
     )
+
     ## Run KeyPoint Extractor
     court_keypoints_per_frame = court_keypoint_detector.get_court_keypoints(
         video_frames,
         read_from_stub=True,
         stub_path=os.path.join(args.stub_path, "court_key_points_stub.pkl"),
+    )
+
+    shot_detector = ShotDetector(
+        hoop_keypoint_idx=None,  # Let it try all positions
+        primary_overlap_threshold=0.05,  # Very low
+        secondary_overlap_threshold=0.01,  # Extremely low
+        proximity_threshold=120,  # Generous proximity
+        trajectory_frames=3,
+        shot_cooldown=15,  # Even shorter cooldown
     )
 
     # Remove Wrong Ball Detections
@@ -110,6 +124,13 @@ def main():
     interceptions = pass_and_interception_detector.detect_interceptions(
         ball_aquisition, player_assignment
     )
+    shot_events = shot_detector.detect_shots_in_video(
+        ball_tracks,
+        court_keypoints_per_frame,
+        ball_aquisition,
+        player_assignment,
+        video_frames,
+    )
 
     # Tactical View
     tactical_view_converter = TacticalViewConverter(
@@ -139,8 +160,12 @@ def main():
         player_distances_per_frame
     )
 
+    # Shot detection
+
     # Draw output
+
     # Initialize Drawers
+    shot_drawer = ShotDrawer()
     player_tracks_drawer = PlayerTracksDrawer()
     ball_tracks_drawer = BallTracksDrawer()
     court_keypoint_drawer = CourtKeypointDrawer()
@@ -175,6 +200,9 @@ def main():
     output_video_frames = pass_and_interceptions_drawer.draw(
         output_video_frames, passes, interceptions
     )
+    output_video_frames = shot_drawer.draw(
+        output_video_frames, shot_events, shot_detector
+    )
 
     # Speed and Distance Drawer
     output_video_frames = speed_and_distance_drawer.draw(
@@ -198,6 +226,9 @@ def main():
 
     # Save video
     save_video(output_video_frames, args.output_video)
+    print(f"Final shot statistics:")
+    print(f"Team 1: {shot_detector.team_shots[1]} shots")
+    print(f"Team 2: {shot_detector.team_shots[2]} shots")
 
 
 if __name__ == "__main__":

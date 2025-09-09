@@ -80,7 +80,7 @@ class HoopTracker:
                 cls_id = frame_detection[3]
                 track_id = frame_detection[4]
 
-                if cls_id == cls_names_inv["Hoop"]:
+                if cls_id == cls_names_inv["Basketball Hoop"]:
                     tracks[frame_num][track_id] = {"bbox": bbox}
 
         if stub_path:
